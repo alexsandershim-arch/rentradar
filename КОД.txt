@@ -1,0 +1,438 @@
+import os, textwrap, zipfile, json
+
+root = "/mnt/data/rentradar_prototype"
+os.makedirs(root, exist_ok=True)
+
+files = {
+"README.md": r"""
+# RentRadar — прототип Telegram Mini App
+
+Первая версия: интерфейс поиска аренды, фильтры, карточки объявлений, RentScore,
+избранное в браузере, FastAPI backend и Telegram-бот для запуска Mini App.
+
+**Важно:** в `backend/app/data/listings.json` находятся демонстрационные записи.
+Они не являются реальными объявлениями. Для публичного запуска замените их
+данными из источников, доступ к которым разрешён договором/API/партнёрским фидом.
+
+## Состав
+- `frontend/` — React + Vite, интерфейс Mini App.
+- `backend/` — FastAPI, поиск по демонстрационному каталогу.
+- `bot/` — минимальный Telegram-бот на aiogram.
+- `docs/` — следующие шаги и правила подключения источников.
+
+## Быстрый запуск локально
+
+### 1. Backend
+Требуется Python 3.11+.
+
+```bash
+cd backend
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+Проверка: http://localhost:8000/health  
+Документация API: http://localhost:8000/docs
+
+### 2. Frontend
+Требуется Node.js 20+.
+
+В новом терминале:
+```bash
+cd frontend
+npm install
+npm run dev
+```
+Откройте адрес Vite (обычно http://localhost:5173).
+
+Frontend ожидает backend на `http://localhost:8000`. Можно изменить через
+`frontend/.env` (скопируйте `.env.example` в `.env`).
+
+### 3. Telegram-бот (необязательно для локальной проверки)
+Создайте бота через `@BotFather`, задайте Mini App URL после публикации frontend
+по HTTPS. Затем:
+
+```bash
+cd bot
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+# заполните BOT_TOKEN и WEBAPP_URL
+python main.py
+```
+
+Не публикуйте токен бота и не добавляйте `.env` в git.
+
+## Что уже работает
+- переключение «Долгосрочно / Посуточно»;
+- текстовый запрос и базовое извлечение параметров;
+- город, бюджет и комнаты;
+- сортировка по RentScore и цене;
+- карточки с пометкой «ДЕМО»;
+- избранное в localStorage;
+- переход на исходный URL, если он задан в записи;
+- API `/api/search`, `/api/listings`, `/health`.
+
+## Что пока не подключено
+- реальные API/партнёрские фиды площадок;
+- реальная проверка доступности и актуальности объявления;
+- production-авторизация Telegram `initData`;
+- платежи, уведомления и карта;
+- LLM-провайдер. Сейчас парсер запроса работает локально по простым правилам.
+
+## Безопасность перед публичным запуском
+1. Разместить backend и frontend на HTTPS.
+2. Проверять подпись Telegram `initData` на backend (не доверять `initDataUnsafe`).
+3. Вынести секреты в переменные окружения.
+4. Добавить rate limiting, логи, мониторинг и резервное копирование.
+5. Подключать только источники с разрешённым способом доступа и использования данных.
+6. Не показывать демо-данные как реальные предложения.
+""",
+"backend/requirements.txt": "fastapi==0.115.12\nuvicorn[standard]==0.34.0\npydantic==2.10.6\n",
+"backend/app/__init__.py": "",
+"backend/app/main.py": r"""
+from pathlib import Path
+import json
+import re
+from typing import Optional, Literal
+from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA = json.loads((BASE_DIR / "data" / "listings.json").read_text(encoding="utf-8"))
+
+app = FastAPI(title="RentRadar API", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Для production заменить на домен Mini App.
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+class SearchRequest(BaseModel):
+    query: str = ""
+    rental_type: Literal["long_term", "daily"] = "long_term"
+    city: Optional[str] = None
+    max_price: Optional[int] = Field(default=None, ge=0)
+    rooms: Optional[int] = Field(default=None, ge=0)
+    pets_allowed: Optional[bool] = None
+
+def parse_query(query: str) -> dict:
+    """Простой локальный парсер для прототипа; позже заменяется LLM/structured output."""
+    q = query.lower()
+    result = {}
+    cities = ["москва", "санкт-петербург", "казань"]
+    for city in cities:
+        if city in q:
+            result["city"] = city.title() if city != "санкт-петербург" else "Санкт-Петербург"
+    price = re.search(r"(?:до|не дороже|максимум)\s*([\d\s]+)\s*(?:₽|руб)?", q)
+    if price:
+        digits = re.sub(r"\D", "", price.group(1))
+        if digits:
+            result["max_price"] = int(digits)
+    if "студ" in q:
+        result["rooms"] = 0
+    elif "однокомнат" in q or "1-ком" in q or "1 комнат" in q:
+        result["rooms"] = 1
+    elif "двухкомнат" in q or "2-ком" in q or "2 комнат" in q:
+        result["rooms"] = 2
+    if "кош" in q or "с животн" in q or "с собак" in q:
+        result["pets_allowed"] = True
+    if "посуточ" in q or "ноч" in q:
+        result["rental_type"] = "daily"
+    return result
+
+def score_listing(item: dict, request: SearchRequest) -> int:
+    score = 55
+    if request.city and item["city"].lower() == request.city.lower():
+        score += 15
+    if request.max_price:
+        price = item["price"]
+        score += 20 if price <= request.max_price else -min(20, int((price-request.max_price)/request.max_price*30))
+    if request.rooms is not None and item["rooms"] == request.rooms:
+        score += 8
+    if request.pets_allowed is True and item["pets_allowed"]:
+        score += 7
+    return max(0, min(100, score))
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "rentradar-api", "demo_data": True}
+
+@app.get("/api/listings")
+def listings():
+    return {"items": DATA, "demo_data": True}
+
+@app.post("/api/search")
+def search(payload: SearchRequest):
+    parsed = parse_query(payload.query)
+    # Явные параметры формы имеют приоритет над извлечёнными из текста.
+    data = payload.model_dump()
+    for key, value in parsed.items():
+        if data.get(key) is None or (key == "rental_type" and data[key] == "long_term"):
+            data[key] = value
+    req = SearchRequest(**data)
+
+    results = []
+    for item in DATA:
+        if item["rental_type"] != req.rental_type:
+            continue
+        if req.city and item["city"].lower() != req.city.lower():
+            continue
+        if req.max_price and item["price"] > req.max_price:
+            continue
+        if req.rooms is not None and item["rooms"] != req.rooms:
+            continue
+        if req.pets_allowed is True and not item["pets_allowed"]:
+            continue
+        enriched = {**item, "rent_score": score_listing(item, req)}
+        results.append(enriched)
+
+    results.sort(key=lambda x: (x["rent_score"], -x["price"]), reverse=True)
+    return {
+        "items": results,
+        "count": len(results),
+        "parsed_query": {
+            "rental_type": req.rental_type,
+            "city": req.city,
+            "max_price": req.max_price,
+            "rooms": req.rooms,
+            "pets_allowed": req.pets_allowed,
+        },
+        "demo_data": True,
+        "notice": "Демонстрационные данные. Это не актуальные предложения рынка."
+    }
+""",
+"backend/app/data/listings.json": json.dumps([
+    {"id":"demo-001","title":"Светлая однокомнатная квартира рядом с метро","city":"Москва","district":"Сокол","address":"Демонстрационный адрес, Москва","price":58000,"price_period":"month","rooms":1,"area":38,"pets_allowed":True,"rental_type":"long_term","source":"DEMO","source_url":"","description":"Учебная запись для проверки интерфейса. Не является реальным объявлением.","image_url":"","updated_at":"2026-12-01"},
+    {"id":"demo-002","title":"Студия в современном жилом комплексе","city":"Москва","district":"Хорошёво-Мнёвники","address":"Демонстрационный адрес, Москва","price":49000,"price_period":"month","rooms":0,"area":27,"pets_allowed":False,"rental_type":"long_term","source":"DEMO","source_url":"","description":"Учебная запись для проверки интерфейса. Не является реальным объявлением.","image_url":"","updated_at":"2026-12-01"},
+    {"id":"demo-003","title":"Двухкомнатная квартира для семьи","city":"Санкт-Петербург","district":"Петроградский","address":"Демонстрационный адрес, Санкт-Петербург","price":72000,"price_period":"month","rooms":2,"area":54,"pets_allowed":True,"rental_type":"long_term","source":"DEMO","source_url":"","description":"Учебная запись для проверки интерфейса. Не является реальным объявлением.","image_url":"","updated_at":"2026-12-01"},
+    {"id":"demo-004","title":"Уютная квартира для короткой поездки","city":"Санкт-Петербург","district":"Центральный","address":"Демонстрационный адрес, Санкт-Петербург","price":4200,"price_period":"night","rooms":1,"area":32,"pets_allowed":False,"rental_type":"daily","source":"DEMO","source_url":"","description":"Учебная запись для проверки интерфейса. Не является реальным объявлением.","image_url":"","updated_at":"2026-12-01"},
+    {"id":"demo-005","title":"Студия в центре Казани","city":"Казань","district":"Вахитовский","address":"Демонстрационный адрес, Казань","price":3500,"price_period":"night","rooms":0,"area":25,"pets_allowed":True,"rental_type":"daily","source":"DEMO","source_url":"","description":"Учебная запись для проверки интерфейса. Не является реальным объявлением.","image_url":"","updated_at":"2026-12-01"}
+], ensure_ascii=False, indent=2),
+"frontend/package.json": json.dumps({
+    "name":"rentradar-miniapp","version":"0.1.0","private":True,"type":"module",
+    "scripts":{"dev":"vite --host 0.0.0.0","build":"vite build","preview":"vite preview --host 0.0.0.0"},
+    "dependencies":{"@vitejs/plugin-react":"latest","vite":"latest","react":"latest","react-dom":"latest","lucide-react":"^0.468.0"},
+    "devDependencies":{}
+}, indent=2),
+"frontend/index.html": """<!doctype html>
+<html lang="ru"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="theme-color" content="#101827"/><title>RentRadar</title></head><body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body></html>""",
+"frontend/.env.example": "VITE_API_URL=http://localhost:8000\n",
+"frontend/src/main.jsx": r"""
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './style.css';
+const tg = window.Telegram?.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+createRoot(document.getElementById('root')).render(<App />);
+""",
+"frontend/src/App.jsx": r"""
+import React, { useEffect, useMemo, useState } from 'react';
+import { Search, Heart, SlidersHorizontal, MapPin, Sparkles, ArrowUpRight, Home, CalendarDays, PawPrint, ChevronDown } from 'lucide-react';
+
+const API = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const money = (n) => new Intl.NumberFormat('ru-RU').format(n) + ' ₽';
+
+export default function App() {
+  const [type, setType] = useState('long_term');
+  const [query, setQuery] = useState('Однокомнатная квартира в Москве до 65 000 ₽, можно с кошкой');
+  const [city, setCity] = useState('');
+  const [budget, setBudget] = useState('');
+  const [rooms, setRooms] = useState('');
+  const [pets, setPets] = useState(false);
+  const [items, setItems] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [favorites, setFavorites] = useState(() => JSON.parse(localStorage.getItem('rr-favorites') || '[]'));
+  const [showFavorites, setShowFavorites] = useState(false);
+
+  useEffect(() => { localStorage.setItem('rr-favorites', JSON.stringify(favorites)); }, [favorites]);
+
+  const search = async () => {
+    setBusy(true); setError('');
+    try {
+      const response = await fetch(`${API}/api/search`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({
+          query, rental_type: type,
+          city: city || null, max_price: budget ? Number(budget) : null,
+          rooms: rooms === '' ? null : Number(rooms), pets_allowed: pets ? true : null
+        })
+      });
+      if (!response.ok) throw new Error('Сервис поиска вернул ошибку');
+      const data = await response.json();
+      setItems(data.items || []);
+    } catch (e) { setError('Не удалось подключиться к серверу. Проверьте, запущен ли backend.'); }
+    finally { setBusy(false); }
+  };
+
+  useEffect(() => { search(); }, [type]);
+
+  const visible = useMemo(() => showFavorites ? items.filter(x => favorites.includes(x.id)) : items, [items, favorites, showFavorites]);
+  const toggleFavorite = (id) => setFavorites(old => old.includes(id) ? old.filter(x => x !== id) : [...old, id]);
+
+  return <div className="app-shell">
+    <header className="topbar">
+      <div className="brand"><div className="brand-mark"><Home size={19}/></div><div><b>RentRadar</b><small>умный поиск жилья</small></div></div>
+      <button className={`icon-button ${showFavorites?'active':''}`} onClick={() => setShowFavorites(!showFavorites)} aria-label="Избранное"><Heart size={19}/><span>{favorites.length}</span></button>
+    </header>
+
+    <main>
+      <section className="hero">
+        <div className="eyebrow"><Sparkles size={14}/> AI-ПОИСК ЖИЛЬЯ</div>
+        <h1>Найди жильё.<br/><em>Не переплачивай.</em></h1>
+        <p>Сравниваем предложения и помогаем заметить действительно выгодные варианты.</p>
+      </section>
+
+      <section className="search-panel">
+        <div className="tabs">
+          <button className={type==='long_term'?'selected':''} onClick={()=>{setType('long_term');setShowFavorites(false)}}>На длительный срок</button>
+          <button className={type==='daily'?'selected':''} onClick={()=>{setType('daily');setShowFavorites(false)}}>Посуточно</button>
+        </div>
+        <label className="query-label">Опишите, что вы ищете</label>
+        <div className="query-box"><Sparkles size={18}/><textarea value={query} onChange={e=>setQuery(e.target.value)} rows="3" placeholder="Например: студия в Казани до 40 тысяч..."/></div>
+        <div className="filters">
+          <label><span><MapPin size={14}/> Город</span><select value={city} onChange={e=>setCity(e.target.value)}><option value="">Любой город</option><option>Москва</option><option>Санкт-Петербург</option><option>Казань</option></select></label>
+          <label><span>Макс. бюджет, ₽</span><input value={budget} onChange={e=>setBudget(e.target.value)} inputMode="numeric" placeholder={type==='daily'?'5000':'65000'}/></label>
+          <label><span><Home size={14}/> Комнаты</span><select value={rooms} onChange={e=>setRooms(e.target.value)}><option value="">Любое</option><option value="0">Студия</option><option value="1">1</option><option value="2">2</option><option value="3">3+</option></select></label>
+        </div>
+        <label className="pet-check"><input type="checkbox" checked={pets} onChange={e=>setPets(e.target.checked)}/><PawPrint size={15}/> Можно с животными</label>
+        <button className="search-button" onClick={search} disabled={busy}>{busy?'Ищем варианты…':<><Search size={18}/> Найти жильё</>}</button>
+      </section>
+
+      <section className="results-head">
+        <div><div className="section-kicker">{showFavorites?'ВАШ СПИСОК':'ПОДБОРКА RENTRADAR'}</div><h2>{showFavorites?'Избранное':'Подходящие варианты'} <span>{visible.length}</span></h2></div>
+        <button className="sort-button" onClick={()=>setItems([...items].sort((a,b)=>b.rent_score-a.rent_score))}><SlidersHorizontal size={15}/> Выгодные</button>
+      </section>
+      {error && <div className="error">{error}</div>}
+      <div className="demo-note">ДЕМО-РЕЖИМ · тестовые объявления, не реальные предложения</div>
+      <section className="listing-grid">
+        {visible.map(item => <article className="listing" key={item.id}>
+          <div className="listing-art"><div className="art-glow"/><div className="art-house"><Home size={42}/></div><span className="demo-pill">DEMO</span><button className={`favorite ${favorites.includes(item.id)?'saved':''}`} onClick={()=>toggleFavorite(item.id)}><Heart size={17} fill={favorites.includes(item.id)?'currentColor':'none'}/></button></div>
+          <div className="listing-body">
+            <div className="score-line"><span className="score"><Sparkles size={13}/> RentScore {item.rent_score}</span><span className="source">{item.source}</span></div>
+            <h3>{item.title}</h3>
+            <div className="location"><MapPin size={14}/>{item.district}, {item.city}</div>
+            <div className="facts"><span>{item.rooms===0?'Студия':`${item.rooms}-комн.`}</span><span>{item.area} м²</span><span>{item.pets_allowed?'Можно с питомцами':'Без питомцев'}</span></div>
+            <div className="price-row"><b>{money(item.price)}</b><small>/{item.price_period==='night'?'ночь':'мес.'}</small></div>
+            <button className="details-button" onClick={()=>alert(item.description)}>Подробнее <ArrowUpRight size={16}/></button>
+          </div>
+        </article>)}
+        {!busy && visible.length===0 && <div className="empty"><Search size={25}/><b>Пока ничего не найдено</b><span>Измените параметры поиска или переключите тип аренды.</span></div>}
+      </section>
+    </main>
+    <footer><span>RentRadar © 2026</span><span>Поиск умнее. Аренда выгоднее.</span></footer>
+  </div>;
+}
+""",
+"frontend/src/style.css": r"""
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
+:root{font-family:'DM Sans',sans-serif;color:#eef3f8;background:#0b1220;font-synthesis:none}
+*{box-sizing:border-box}body{margin:0;min-width:320px;background:radial-gradient(ellipse at 70% 0%,#1d3550 0,transparent 38%),#0b1220}
+button,input,textarea,select{font:inherit}.app-shell{max-width:1120px;margin:auto;padding:0 28px}
+.topbar{height:82px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #ffffff13}
+.brand{display:flex;gap:11px;align-items:center}.brand-mark{width:39px;height:39px;border-radius:13px;background:#b9f36b;color:#142313;display:grid;place-items:center}.brand b{display:block;font:800 17px Manrope}.brand small{display:block;color:#8e9cac;font-size:11px;margin-top:1px}
+.icon-button{border:1px solid #ffffff20;background:#111d2d;color:#dce7f1;border-radius:12px;padding:10px 12px;display:flex;gap:8px;align-items:center}.icon-button.active,.favorite.saved{color:#b9f36b}
+main{max-width:850px;margin:0 auto}.hero{padding:53px 0 29px}.eyebrow,.section-kicker{display:flex;align-items:center;gap:7px;color:#b9f36b;font-size:10px;font-weight:700;letter-spacing:1.6px}.hero h1{font:800 clamp(38px,7vw,62px)/1.04 Manrope;letter-spacing:-2.8px;margin:16px 0}.hero h1 em{font-style:normal;color:#b9f36b}.hero p{color:#a7b5c5;max-width:480px;line-height:1.65;margin:0;font-size:15px}
+.search-panel{background:#f4f6f7;color:#14202d;padding:22px;border-radius:20px;box-shadow:0 20px 70px #0004}.tabs{display:flex;background:#e6eaed;padding:4px;border-radius:11px;gap:4px}.tabs button{border:0;background:transparent;color:#697583;padding:10px 15px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer}.tabs button.selected{background:#fff;color:#152233;box-shadow:0 2px 6px #0001}.query-label{display:block;font-size:12px;font-weight:700;margin:19px 0 8px}.query-box{display:flex;gap:10px;align-items:flex-start;background:#fff;border:1px solid #dfe5e8;border-radius:12px;padding:13px;color:#738291}.query-box textarea{border:0;outline:0;resize:vertical;flex:1;color:#182635;min-height:50px;background:transparent;font-size:14px;line-height:1.5}.filters{display:grid;grid-template-columns:1.1fr 1fr .8fr;gap:10px;margin-top:13px}.filters label{display:flex;flex-direction:column;gap:7px;font-size:10px;color:#6b7885;font-weight:700}.filters label span{display:flex;align-items:center;gap:5px}.filters input,.filters select{width:100%;border:1px solid #dfe5e8;border-radius:9px;padding:11px 10px;background:#fff;color:#1b2937;outline:none;font-size:12px}.pet-check{display:flex;align-items:center;gap:8px;color:#536272;font-size:12px;margin:14px 0;cursor:pointer}.pet-check input{accent-color:#263e2b}.search-button{border:0;width:100%;border-radius:11px;background:#b9f36b;color:#142313;padding:14px;font-weight:800;font-size:13px;display:flex;justify-content:center;align-items:center;gap:8px;cursor:pointer}.search-button:disabled{opacity:.6}
+.results-head{display:flex;justify-content:space-between;align-items:end;margin:39px 0 14px}.section-kicker{font-size:9px}.results-head h2{font:700 23px Manrope;margin:6px 0 0}.results-head h2 span{font:600 12px 'DM Sans';color:#8e9cac;background:#1a2939;padding:4px 8px;border-radius:20px;vertical-align:middle;margin-left:5px}.sort-button{border:1px solid #ffffff24;background:#142236;color:#c9d5df;padding:9px 12px;border-radius:9px;display:flex;gap:7px;align-items:center;font-size:11px}
+.demo-note{font-size:9px;letter-spacing:1px;color:#d8b46c;margin:0 0 12px}.listing-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}.listing{border:1px solid #ffffff17;background:#111d2c;border-radius:16px;overflow:hidden}.listing-art{height:142px;position:relative;overflow:hidden;background:linear-gradient(130deg,#314a5c,#192e40 55%,#52675c);display:grid;place-items:center}.art-glow{position:absolute;width:170px;height:170px;border-radius:50%;background:#b9f36b20;filter:blur(4px)}.art-house{width:90px;height:90px;border:1px solid #ffffff42;border-radius:25px;display:grid;place-items:center;color:#d7e6d0;background:#ffffff0b;backdrop-filter:blur(4px)}.demo-pill{position:absolute;left:12px;top:12px;background:#d8b46c;color:#332817;font-size:8px;font-weight:800;letter-spacing:1px;padding:5px 7px;border-radius:5px}.favorite{position:absolute;right:11px;top:10px;width:32px;height:32px;border:1px solid #ffffff35;border-radius:50%;background:#102030b8;color:#fff;display:grid;place-items:center;cursor:pointer}.listing-body{padding:15px}.score-line{display:flex;justify-content:space-between;align-items:center}.score{color:#b9f36b;font-size:10px;font-weight:700;display:flex;align-items:center;gap:5px}.source{font-size:9px;color:#77899a}.listing h3{font:700 15px/1.35 Manrope;margin:11px 0 7px;min-height:40px}.location{display:flex;align-items:center;gap:5px;color:#9eafbf;font-size:11px}.facts{display:flex;gap:7px;flex-wrap:wrap;margin:13px 0}.facts span{background:#1b2b3c;color:#b7c4d0;padding:5px 7px;border-radius:5px;font-size:9px}.price-row{display:flex;align-items:baseline;gap:5px;margin:13px 0}.price-row b{font:800 20px Manrope}.price-row small{color:#95a5b4;font-size:10px}.details-button{border:1px solid #ffffff24;background:transparent;color:#dce7f1;border-radius:8px;width:100%;padding:10px;display:flex;align-items:center;justify-content:center;gap:7px;font-size:11px;font-weight:700;cursor:pointer}.empty{grid-column:1/-1;border:1px dashed #ffffff30;border-radius:15px;padding:35px;display:flex;flex-direction:column;align-items:center;gap:10px;color:#9babb9;text-align:center}.empty b{color:#e8eef4}.empty span{font-size:12px}.error{background:#532d32;color:#ffd9dc;border-radius:9px;padding:10px;font-size:12px;margin:10px 0}
+footer{max-width:850px;margin:45px auto 0;padding:20px 0 30px;border-top:1px solid #ffffff15;display:flex;justify-content:space-between;color:#708193;font-size:10px}
+@media(max-width:640px){.app-shell{padding:0 16px}.topbar{height:68px}.hero{padding:38px 0 23px}.hero h1{letter-spacing:-1.8px}.search-panel{padding:15px;border-radius:16px}.filters{grid-template-columns:1fr 1fr}.filters label:first-child{grid-column:1/-1}.listing-grid{grid-template-columns:1fr}.listing-art{height:125px}.results-head{margin-top:30px}.sort-button{font-size:10px}footer{font-size:9px}}
+""",
+"bot/requirements.txt": "aiogram==3.17.0\npython-dotenv==1.0.1\n",
+"bot/.env.example": "BOT_TOKEN=PASTE_TELEGRAM_BOT_TOKEN\nWEBAPP_URL=https://your-domain.example\n",
+"bot/main.py": r"""
+import asyncio
+import os
+from aiogram import Bot, Dispatcher
+from aiogram.filters import CommandStart
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
+from dotenv import load_dotenv
+
+load_dotenv()
+TOKEN = os.getenv("BOT_TOKEN")
+WEBAPP_URL = os.getenv("WEBAPP_URL")
+
+async def main():
+    if not TOKEN or not WEBAPP_URL:
+        raise RuntimeError("Заполните BOT_TOKEN и WEBAPP_URL в .env")
+    bot = Bot(TOKEN)
+    dp = Dispatcher()
+
+    @dp.message(CommandStart())
+    async def start(message: Message):
+        keyboard = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="Открыть RentRadar", web_app=WebAppInfo(url=WEBAPP_URL))]],
+            resize_keyboard=True
+        )
+        await message.answer(
+            "Привет! Это RentRadar — умный поиск жилья.\\n"
+            "Откройте Mini App и опишите, какую квартиру ищете.\\n\\n"
+            "Сейчас доступен демонстрационный каталог.",
+            reply_markup=keyboard
+        )
+
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
+""",
+"docs/NEXT_STEPS.md": r"""
+# Следующие шаги после локального прототипа
+
+## P0 — до демонстрации пользователям
+- [ ] Подтвердить продуктовые требования и города запуска.
+- [ ] Выбрать первый источник объявлений с разрешённым API/фидом.
+- [ ] Получить письменное подтверждение прав на отображение цены, фото, описаний и ссылок.
+- [ ] Заменить демонстрационные записи реальными данными.
+- [ ] Ограничить CORS доменом приложения.
+- [ ] Добавить серверную валидацию Telegram initData.
+- [ ] Добавить обработку ошибок, логи и мониторинг.
+
+## P1 — следующий релиз
+- [ ] Подключить LLM для извлечения структурированных параметров.
+- [ ] Добавить уточняющие вопросы для дат посуточной аренды.
+- [ ] Добавить PostgreSQL и миграции.
+- [ ] Реализовать дедупликацию объектов и объявлений.
+- [ ] Сравнивать цену с похожими объектами в том же районе и сегменте.
+- [ ] Добавить сохранённые поиски и уведомления.
+
+## P2 — рост
+- [ ] Карта и геопоиск.
+- [ ] История цен и контроль актуальности.
+- [ ] Кабинет партнёров и аналитика.
+- [ ] Платная подписка и партнёрская атрибуция.
+
+## Принцип оценки RentScore
+Не считать «дешевле» автоматически «выгоднее». Сравнивать только сопоставимые
+объекты: тот же город/район, тип аренды, даты (для посуточной), число комнат,
+площадь и набор условий. Показывать пользователю факторы оценки и уровень
+уверенности. Не генерировать объявления, цены или URL с помощью LLM.
+"""
+}
+
+for rel, content in files.items():
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+zip_path = "/mnt/data/rentradar_prototype.zip"
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    for folder, _, names in os.walk(root):
+        for name in names:
+            full = os.path.join(folder, name)
+            z.write(full, os.path.relpath(full, root))
+
+print("Готово: создан архив проекта RentRadar.")
+print(f"Файлов: {len(files)}")
+print(zip_path)
