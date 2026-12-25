@@ -3,7 +3,7 @@ import {Search,Heart,SlidersHorizontal,MapPin,Sparkles,ArrowUpRight,Home,PawPrin
 const API=import.meta.env.VITE_API_URL||"http://localhost:8000";
 const money=n=>new Intl.NumberFormat("ru-RU").format(n)+" ₽";
 export default function App(){
- const [type,setType]=useState("long_term"),[query,setQuery]=useState("Однокомнатная квартира в Москве до 65 000 ₽, можно с кошкой");
+ const [type,setType]=useState("long_term"),[query,setQuery]=useState("");
  const [city,setCity]=useState(""),[budget,setBudget]=useState(""),[rooms,setRooms]=useState(""),[pets,setPets]=useState(false);
  const [items,setItems]=useState([]),[busy,setBusy]=useState(false),[error,setError]=useState("");
  const [favorites,setFavorites]=useState(()=>JSON.parse(localStorage.getItem("rr-favorites")||"[]")),[showFavorites,setShowFavorites]=useState(false);
